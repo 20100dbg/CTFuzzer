@@ -1,0 +1,11 @@
+/api
+/admin
+/auth
+/login
+/graphql
+/debug
+/internal
+endpoint
+fetch(
+axios
+XMLHttpRequest
