@@ -470,6 +470,10 @@ def ask_yn(prompt: str, default: bool = True) -> bool:
             return False
         print("Please enter 'y' or 'n'.")
 
+def prompt_or_default(prompt: str, default: str, interactive: bool) -> str:
+    if not interactive:
+        return default
+    return input(f"{prompt} [{default}]: ").strip() or default
 
 def emit(message: str = "", *, to_console: bool = True) -> None:
     if to_console or out_file is None:
@@ -523,8 +527,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("url", nargs="?", help="Target URL or file of URLs")
 parser.add_argument("-u", "--urls", help="Target URL or file of URLs")
 parser.add_argument("-d", "--delay", type=int, default=100, help="Delay in ms between two requests")
-parser.add_argument("-a", "--add", action="store_true", help="Add found URLs to scans")
+parser.add_argument("-a", "--add", action="store_true", help="Add found URLs to following scans")
+parser.add_argument("-f", "--filter", help="Save output to a text file")
 parser.add_argument("-o", "--output", help="Save output to a text file")
+parser.add_argument("-i", "--interactive", help="Ask for confirmation before each scan")
 args = parser.parse_args()
 
 param_value = "whoami;dir;id;ls"
@@ -549,7 +555,7 @@ default_ffuf_opts = f"-t 2 -p {delay} -H 'User-Agent: Mozilla/5.0'"
 
 emit(f"Loaded {len(urls)} URLs")
 
-if ask_yn("\nAnalyze robots.txt"):
+if not args.interactive or ask_yn("\nAnalyze robots.txt"):
     nb_found = 0
 
     for url in root_urls:
@@ -583,7 +589,7 @@ if ask_yn("\nAnalyze robots.txt"):
         emit("[-] No robots.txt file found")
 
 
-if ask_yn("\nAnalyze sitemap.xml"):
+if not args.interactive or ask_yn("\nAnalyze sitemap.xml"):
     nb_found = 0
 
     for url in root_urls:
@@ -600,7 +606,7 @@ if ask_yn("\nAnalyze sitemap.xml"):
         emit("[-] No sitemap.xml file found")
 
 
-if ask_yn("\nSearch URLs recursively"):
+if not args.interactive or ask_yn("\nSearch URLs recursively"):
     
     for url in root_urls:
 
@@ -629,7 +635,7 @@ if ask_yn("\nSearch URLs recursively"):
                 allowed_hosts = extract_hosts(urls)
 
 
-if ask_yn("\nRun whatweb on root URLs"):
+if not args.interactive or ask_yn("\nRun whatweb on root URLs"):
     
     for url in root_urls:
         found_headers = get_recon_headers(url)
@@ -639,18 +645,13 @@ if ask_yn("\nRun whatweb on root URLs"):
             emit("\n".join(found_headers))
             emit()
 
-        """
-        cmd = f"whatweb {url}"
-        emit(cmd)
-        os.system(cmd)
-        """
         cmd = ["whatweb", url]
         emit(shlex.join(cmd))
         run_tool(cmd, output_file=out_file)
 
 
 
-if ask_yn("\nTest HTTP methods"):
+if not args.interactive or ask_yn("\nTest HTTP methods"):
 
     for url in urls:
         result = probe_http_methods(url)
@@ -660,20 +661,12 @@ if ask_yn("\nTest HTTP methods"):
             emit("\n".join(result))
 
 
-if ask_yn("\nTest parameters"):
-    wordlist = input("Wordlist [burp-parameter-names.txt]: ").strip()
-    wordlist = "burp-parameter-names.txt" if not wordlist else wordlist
-
-    filters = input(f"ffuf filters [{default_ffuf_opts}]: ").strip() or default_ffuf_opts
+if not args.interactive or ask_yn("\nTest parameters"):
     
+    wordlist = prompt_or_default("Wordlist", "burp-parameter-names.txt", args.interactive)
+    filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
+
     for url in urls:
-
-        """
-        cmd = f"ffuf -u '{url}?&FUZZ={param_value}' -d 'FUZZ={param_value}' -w {wordlist} {filters} -ac {get_ffuf_output("params")} 2>/dev/null"
-        emit(cmd)
-        os.system(cmd)
-        """
-
         cmd = [
             "ffuf",
             "-u", f"{url}?&FUZZ={param_value}",
@@ -689,15 +682,16 @@ if ask_yn("\nTest parameters"):
         run_tool(cmd, output_file=out_file, ignore_stderr=True)
 
 
-if ask_yn("\nDirectory bruteforcing"):
-    wordlist = input("Wordlist [web_best.txt]: ").strip()
-    wordlist = "web_best.txt" if not wordlist else wordlist
-    filters = input(f"ffuf filters [{default_ffuf_opts}]: ").strip() or default_ffuf_opts
+if not args.interactive or ask_yn("\nDirectory bruteforcing"):
+
+    wordlist = prompt_or_default("Wordlist", "web_best.txt", args.interactive)
+    filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
     
     for url in parent_dirs:
         cmd = f"ffuf -u {url}FUZZ -w {wordlist} {filters} -ac {get_ffuf_output("dir")} 2>/dev/null"
-        emit(cmd)
-        os.system(cmd)
+
+        emit(shlex.join(cmd))
+        run_tool(cmd, output_file=out_file, ignore_stderr=True)
 
 emit()
 emit("All done.")
