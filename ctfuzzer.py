@@ -112,7 +112,7 @@ def is_ignored_file(url: str) -> bool:
 
 def is_script_or_text_response(url: str, res) -> bool:
     ext = get_url_ext(url)
-    if ext in SCRIPT_EXT or ext in TEXT_EXT:
+    if not ext or ext in SCRIPT_EXT or ext in TEXT_EXT:
         return True
 
     content_type = (res.headers.get("Content-Type") or "").lower()
@@ -284,7 +284,6 @@ def extract_hosts(urls):
         u = urlsplit(url)
         tmp_urls.append(u.netloc.split(":")[0])
     return list(set(tmp_urls))
-
 
 def get_parent_dirs(urls):
     tmp_urls = []
@@ -503,6 +502,13 @@ def fix_urls(urls: list[str]) -> list[str]:
     return [normalize_target_url(u) for u in urls]
 
 
+def item_in_array(needles, haystack):
+    for n in needles:
+        if n in haystack:
+            return True
+    return False
+
+
 def run_tool(cmd: list[str], emit: Emitter, *, output_file=None, ignore_stderr: bool = False) -> None:
     try:
         proc = subprocess.run(
@@ -524,6 +530,13 @@ def run_tool(cmd: list[str], emit: Emitter, *, output_file=None, ignore_stderr: 
         emit(f"[!] stderr: {proc.stderr.strip()}")
 
 
+def remove_items(items, array):
+    for i in items:
+        if i in array:
+            array.remove(i)
+    return array
+
+
 def main():
 
     parser = argparse.ArgumentParser()
@@ -531,6 +544,7 @@ def main():
     parser.add_argument("-u", "--urls", help="Target URL or file of URLs")
     parser.add_argument("-d", "--delay", type=int, default=100, help="Delay in ms between two requests")
     parser.add_argument("-o", "--output", help="Save output to a text file")
+    parser.add_argument("-m", "--mode", default="all", help="Available modes: all,headers,params,robots,scan_url")
     parser.add_argument("-i", "--interactive", action="store_true", help="Ask for confirmation before each scan")
     args = parser.parse_args()
 
@@ -550,19 +564,24 @@ def main():
     delay = args.delay / 1000
     default_ffuf_opts = f"-t 10 -p {delay} -H 'User-Agent: Mozilla/5.0'"
 
+    mode = args.mode.split(',')
+
     urls_scanned = []
 
     while True:
 
         found_urls = []
         root_urls_to_scan = get_root_urls(urls_to_scan)
+        root_urls_to_scan = remove_items(urls_scanned, root_urls_to_scan)
         allowed_hosts = extract_hosts(urls_to_scan)
         parent_dirs = get_parent_dirs(urls_to_scan)
+        parent_dirs = remove_items(urls_scanned, parent_dirs)
 
         emit(f"Loaded {len(urls_to_scan)} URLs\n")
 
-        if not args.interactive or ask_yn("\nProbe HTTP headers"):
-            
+        if (not args.mode or item_in_array(mode, ["all", "headers"])) and \
+            (not args.interactive or ask_yn("\nProbe HTTP headers")):
+
             for url in urls_to_scan:
                 found_headers = get_recon_headers(url)
 
@@ -570,17 +589,19 @@ def main():
                     emit(f"[*] HTTP headers on {url}")
                     emit("\n".join(found_headers) + "\n")
 
+        if (not args.mode or item_in_array(mode, ["all", "headers"])) and \
+            (not args.interactive or ask_yn("\nRun whatweb")):
 
-        if not args.interactive or ask_yn("\nRun whatweb"):
-            
             for url in parent_dirs:
                 emit(f"[*] Running whatweb on {url}")
                 cmd = ["whatweb", url]
                 emit(shlex.join(cmd))
                 run_tool(cmd, emit)
+                emit()
 
 
-        if not args.interactive or ask_yn("\nTest HTTP methods"):
+        if (not args.mode or item_in_array(mode, ["all", "headers"])) and \
+            (not args.interactive or ask_yn("\nTest HTTP methods")):
 
             for url in urls_to_scan:
                 result = probe_http_methods(url)
@@ -590,13 +611,14 @@ def main():
                     emit("\n".join(result) + "\n")
 
 
-        if not args.interactive or ask_yn("\nTest parameters"):
+        if (not args.mode or item_in_array(mode, ["all", "params"])) and \
+            (not args.interactive or ask_yn("\nTest parameters")):
             
             wordlist = prompt_or_default("Wordlist", "wordlists/arjun_params.txt", args.interactive)
             filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
 
             for url in urls_to_scan:
-                emit(f"[*] Testing parameters on {url}")
+                emit(f"\n[*] Testing parameters on {url}")
 
                 sep = "&" if "?" in url else "?"
                 cmd = ["ffuf", "-u", f"{url}{sep}PARAM=VALUE", "-d", f"PARAM=VALUE", "-w", f"{wordlist}:PARAM", "-w", "wordlists/param_values.txt:VALUE", *shlex.split(filters), "-ac"]
@@ -608,7 +630,9 @@ def main():
                 emit()
 
 
-        if not args.interactive or ask_yn("\nAnalyze robots.txt"):
+        if (not args.mode or item_in_array(mode, ["all", "robots"])) and \
+            (not args.interactive or ask_yn("\nAnalyze robots.txt")):
+
             nb_found = 0
 
             for url in root_urls_to_scan:
@@ -636,7 +660,9 @@ def main():
                 emit("[-] No robots.txt file found")
 
 
-        if not args.interactive or ask_yn("\nAnalyze sitemap.xml"):
+        if (not args.mode or item_in_array(mode, ["all", "robots"])) and \
+            (not args.interactive or ask_yn("\nAnalyze sitemap.xml")):
+
             nb_found = 0
 
             for url in root_urls_to_scan:
@@ -653,7 +679,8 @@ def main():
                 emit("[-] No sitemap.xml file found")
 
 
-        if not args.interactive or ask_yn("\nSearch URLs recursively"):
+        if (not args.mode or item_in_array(mode, ["all", "robots"])) and \
+            (not args.interactive or ask_yn("\nSearch URLs recursively")):
             
             for url in urls_to_scan:
 
@@ -679,13 +706,14 @@ def main():
                     found_urls = merge_lists(found_urls, in_page_urls)
 
 
-        if not args.interactive or ask_yn("\nDirectory bruteforcing"):
+        if (not args.mode or item_in_array(mode, ["all", "scan_url"])) and \
+            (not args.interactive or ask_yn("\nDirectory bruteforcing")):
 
             wordlist = prompt_or_default("Wordlist", "wordlists/web_best.txt", args.interactive)
             filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
             
             for url in parent_dirs:
-                emit(f"[*] Directory fuzzing on {url}")
+                emit(f"\n[*] Directory fuzzing on {url}")
 
                 cmd = ["ffuf", "-u", f"{url}FUZZ", "-w", wordlist, *shlex.split(filters), "-ac"]
                 if args.output:
@@ -698,9 +726,16 @@ def main():
 
         urls_scanned = merge_lists(urls_scanned, urls_to_scan)
 
-        if found_urls:
 
-            urls_to_scan = []
+        print(f"Done scanning {len(urls_to_scan)} URLs")
+        print(f"Found {len(found_urls)} new URLs")
+        print(f"URLs scanned so far {'\n'.join(urls_scanned)}")
+        print()
+
+        urls_to_scan = found_urls
+
+        if args.interactive and ask_yn("Keep scanning ?"):
+
             found_urls = sorted([url for url in found_urls if url not in urls_scanned])
             emit(f"Found {len(found_urls)} URLs, select any URL you want to scan")
             ADD_CUSTOM_LABEL = "[+] Add custom URLs"
@@ -731,9 +766,9 @@ def main():
                         urls_to_scan = [e for e in chosen if e != ADD_CUSTOM_LABEL]
                         urls_to_scan = merge_lists(urls_to_scan, input_urls)
 
-            if not urls_to_scan:
-                emit("All done.")
-                break
+        if not urls_to_scan:
+            emit("All done.")
+            break
 
 
 if __name__ == "__main__":
