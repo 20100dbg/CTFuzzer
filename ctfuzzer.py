@@ -2,10 +2,10 @@
 import argparse
 import os
 import re
-import string
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from simple_term_menu import TerminalMenu
 from bs4 import BeautifulSoup, Comment
 from Levenshtein import ratio
 import requests
@@ -13,6 +13,17 @@ import urllib3
 import shlex
 import subprocess
 
+
+class Emitter:
+    def __init__(self, out_file):
+        self.out_file = out_file
+
+    def __call__(self, message: str = "", to_console: bool = True):
+        if to_console or self.out_file is None:
+            print(message)
+        if self.out_file is not None:
+            self.out_file.write(f"{message}\n")
+            self.out_file.flush()
 
 _CLEAN_TARGET_RE = re.compile(r"^[A-Za-z0-9._~:/@-]+$")
 
@@ -39,6 +50,7 @@ JS_URL_REGEX = re.compile(
 )
 
 s = requests.Session()
+delay = 0.1
 
 def load(filename):
     if not filename:
@@ -117,10 +129,15 @@ def discover_urls_and_dirs(url, allowed_domains, js_hints):
     queue: list[str] = [url]
     queued_or_visited: set[str] = {url}
     visited: set[str] = set()
-    all_urls: list[str] = []
+    discovered_urls: set[str] = set()
     possible_urls = {}
-    comments = []
-    #hints: list[str] = []
+    comments = {}
+
+    def enqueue(candidates) -> None:
+        for candidate in candidates:
+            if candidate not in queued_or_visited and not is_ignored_file(candidate):
+                queued_or_visited.add(candidate)
+                queue.append(candidate)
 
     while queue:
         current_url = queue.pop(0)
@@ -145,9 +162,9 @@ def discover_urls_and_dirs(url, allowed_domains, js_hints):
                 u for u in resolved_js_urls if is_url_from_same_domain(u, allowed_domains)
             ]
 
-            all_urls = merge_lists(all_urls, filtered_js_urls)
-            #possible_urls = merge_lists(possible_urls, res_obj.get("hint_lines", []))
-            
+            discovered_urls.update(filtered_js_urls)
+            enqueue(filtered_js_urls)
+
             if res_obj["hint_lines"]:
                 possible_urls[current_url] = res_obj["hint_lines"]
             continue
@@ -159,17 +176,14 @@ def discover_urls_and_dirs(url, allowed_domains, js_hints):
             if item["raw"] != "/" and is_url_from_same_domain(item["url"], allowed_domains)
         ]
 
-        comments = extract_html_comments(res.text)
+        extracted_comments = extract_html_comments(res.text)
+        if extracted_comments:
+            comments[current_url] = extracted_comments
 
-        # Keep full URLs for downstream checks (forms, comments, methods, fuzzing)
-        all_urls = merge_lists(all_urls, extracted_urls)
+        discovered_urls.update(extracted_urls)
+        enqueue(extracted_urls)
 
-        for next_url in all_urls:
-            if next_url not in queued_or_visited and not is_ignored_file(next_url):
-                queued_or_visited.add(next_url)
-                queue.append(next_url)
-
-    return sorted(all_urls), possible_urls, comments
+    return sorted(discovered_urls), possible_urls, comments
 
 
 def extract_urls_from_page(
@@ -475,13 +489,6 @@ def prompt_or_default(prompt: str, default: str, interactive: bool) -> str:
         return default
     return input(f"{prompt} [{default}]: ").strip() or default
 
-def emit(message: str = "", *, to_console: bool = True) -> None:
-    if to_console or out_file is None:
-        print(message)
-    if out_file is not None:
-        out_file.write(f"{message}\n")
-        out_file.flush()
-
 
 def normalize_target_url(url: str) -> str:
     parts = urlsplit(url.strip())
@@ -496,13 +503,7 @@ def fix_urls(urls: list[str]) -> list[str]:
     return [normalize_target_url(u) for u in urls]
 
 
-def get_ffuf_output(p):
-    if args.output:
-        return f"-of md -o ffuf_{p}_{args.output}"
-    return ""
-
-
-def run_tool(cmd: list[str], *, output_file=None, ignore_stderr: bool = False) -> None:
+def run_tool(cmd: list[str], emit: Emitter, *, output_file=None, ignore_stderr: bool = False) -> None:
     try:
         proc = subprocess.run(
             cmd,
@@ -523,178 +524,217 @@ def run_tool(cmd: list[str], *, output_file=None, ignore_stderr: bool = False) -
         emit(f"[!] stderr: {proc.stderr.strip()}")
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument("url", nargs="?", help="Target URL or file of URLs")
-parser.add_argument("-u", "--urls", help="Target URL or file of URLs")
-parser.add_argument("-d", "--delay", type=int, default=100, help="Delay in ms between two requests")
-parser.add_argument("-a", "--add", action="store_true", help="Add found URLs to following scans")
-parser.add_argument("-f", "--filter", help="Save output to a text file")
-parser.add_argument("-o", "--output", help="Save output to a text file")
-parser.add_argument("-i", "--interactive", help="Ask for confirmation before each scan")
-args = parser.parse_args()
+def main():
 
-param_value = "whoami;dir;id;ls"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("url", nargs="?", help="Target URL or file of URLs")
+    parser.add_argument("-u", "--urls", help="Target URL or file of URLs")
+    parser.add_argument("-d", "--delay", type=int, default=100, help="Delay in ms between two requests")
+    parser.add_argument("-o", "--output", help="Save output to a text file")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Ask for confirmation before each scan")
+    args = parser.parse_args()
 
-out_file = open(args.output, "w", encoding="utf-8") if args.output else None
+    out_file = open(args.output, "w", encoding="utf-8") if args.output else None
+    emit = Emitter(out_file)
 
-urls = args.urls or args.url
-if not urls:
-    parser.error("Provide a target URL/file positionally or via -u/--urls.")
+    urls_to_scan = args.urls or args.url
+    if not urls_to_scan:
+        parser.error("Provide a target URL/file positionally or via -u/--urls.")
 
-urls = load(urls)
-urls = fix_urls(urls)
-root_urls = get_root_urls(urls)
-allowed_hosts = extract_hosts(urls)
-parent_dirs = get_parent_dirs(urls)
+    urls_to_scan = load(urls_to_scan)
+    urls_to_scan = fix_urls(urls_to_scan)
 
-js_hints = load("js_hints.txt")
+    js_hints = load("wordlists/js_hints.txt")
 
-delay = args.delay / 1000
-default_ffuf_opts = f"-t 2 -p {delay} -H 'User-Agent: Mozilla/5.0'"
+    global delay
+    delay = args.delay / 1000
+    default_ffuf_opts = f"-t 10 -p {delay} -H 'User-Agent: Mozilla/5.0'"
 
+    urls_scanned = []
 
-emit(f"Loaded {len(urls)} URLs")
+    while True:
 
-if not args.interactive or ask_yn("\nAnalyze robots.txt"):
-    nb_found = 0
+        found_urls = []
+        root_urls_to_scan = get_root_urls(urls_to_scan)
+        allowed_hosts = extract_hosts(urls_to_scan)
+        parent_dirs = get_parent_dirs(urls_to_scan)
 
-    for url in root_urls:
-        res = http_request("GET", urljoin(url, "robots.txt"))
+        emit(f"Loaded {len(urls_to_scan)} URLs\n")
 
-        if res and res.text:
-            nb_found += 1
-
-            robots_urls, comments = extract_urls_from_robots(res.text, base_url=url)
-            added = compare_lists(urls, robots_urls)
-
-            emit(f"\n[*] {url}")
-            emit(f"Found {len(robots_urls)} URLs, {len(added)} new")
-            emit("\n".join(robots_urls))
-
-
-            if args.add:
-                urls = merge_lists(urls, robots_urls)
-                root_urls = get_root_urls(urls)
-                allowed_hosts = extract_hosts(urls)
-
+        if not args.interactive or ask_yn("\nProbe HTTP headers"):
             
-            if comments:
-                comments_text = "\n".join(comments)
-                emit(f"\nComments: \n{comments_text}\n")
+            for url in urls_to_scan:
+                found_headers = get_recon_headers(url)
+
+                if found_headers:
+                    emit(f"[*] HTTP headers on {url}")
+                    emit("\n".join(found_headers) + "\n")
 
 
-    if nb_found > 0:
-        root_urls = get_root_urls(urls)
-    else:
-        emit("[-] No robots.txt file found")
+        if not args.interactive or ask_yn("\nRun whatweb"):
+            
+            for url in parent_dirs:
+                emit(f"[*] Running whatweb on {url}")
+                cmd = ["whatweb", url]
+                emit(shlex.join(cmd))
+                run_tool(cmd, emit)
 
 
-if not args.interactive or ask_yn("\nAnalyze sitemap.xml"):
-    nb_found = 0
+        if not args.interactive or ask_yn("\nTest HTTP methods"):
 
-    for url in root_urls:
-        full_url = urljoin(url, "sitemap.xml")
-        res = http_request("GET", full_url)
+            for url in urls_to_scan:
+                result = probe_http_methods(url)
 
-        if res and res.text:
-            nb_found += 1
-
-            emit(f"\n[*] {full_url}")
-            emit(res.text)
-
-    if nb_found == 0:
-        emit("[-] No sitemap.xml file found")
+                if result:
+                    emit(f"\n[*] Probing HTTP methods on {url}\n")
+                    emit("\n".join(result) + "\n")
 
 
-if not args.interactive or ask_yn("\nSearch URLs recursively"):
-    
-    for url in root_urls:
+        if not args.interactive or ask_yn("\nTest parameters"):
+            
+            wordlist = prompt_or_default("Wordlist", "wordlists/arjun_params.txt", args.interactive)
+            filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
 
-        found_urls, possible_urls, comments = discover_urls_and_dirs(url, allowed_hosts, js_hints)
-        
+            for url in urls_to_scan:
+                emit(f"[*] Testing parameters on {url}")
+
+                sep = "&" if "?" in url else "?"
+                cmd = ["ffuf", "-u", f"{url}{sep}PARAM=VALUE", "-d", f"PARAM=VALUE", "-w", f"{wordlist}:PARAM", "-w", "wordlists/param_values.txt:VALUE", *shlex.split(filters), "-ac"]
+                if args.output:
+                    cmd.extend(["-of", "md", "-o", f"ffuf_params_{args.output}"])
+
+                emit(shlex.join(cmd) + "\n")
+                run_tool(cmd, emit, ignore_stderr=True)
+                emit()
+
+
+        if not args.interactive or ask_yn("\nAnalyze robots.txt"):
+            nb_found = 0
+
+            for url in root_urls_to_scan:
+                emit(f"[*] Looking for robots.txt on {url}")
+
+                res = http_request("GET", urljoin(url, "robots.txt"))
+
+                if res and res.text:
+                    nb_found += 1
+
+                    robots_urls, comments = extract_urls_from_robots(res.text, base_url=url)
+                    added = compare_lists(urls_to_scan, robots_urls)
+
+                    if added:
+                        found_urls = merge_lists(found_urls, added)
+
+                    emit(f"\n[*] {url}")
+                    emit(f"Found {len(robots_urls)} URLs, {len(added)} new\n")
+                    emit("\n".join(robots_urls) + "\n")
+                    
+                    if comments:
+                        emit(f"Comments: \n{'\n'.join(comments)}\n")
+
+            if nb_found == 0:
+                emit("[-] No robots.txt file found")
+
+
+        if not args.interactive or ask_yn("\nAnalyze sitemap.xml"):
+            nb_found = 0
+
+            for url in root_urls_to_scan:
+                emit(f"[*] Looking for sitemap.xml on {url}")
+
+                full_url = urljoin(url, "sitemap.xml")
+                res = http_request("GET", full_url)
+
+                if res and res.text:
+                    nb_found += 1
+                    emit(res.text)
+
+            if nb_found == 0:
+                emit("[-] No sitemap.xml file found")
+
+
+        if not args.interactive or ask_yn("\nSearch URLs recursively"):
+            
+            for url in urls_to_scan:
+
+                in_page_urls, possible_urls, comments = discover_urls_and_dirs(url, allowed_hosts, js_hints)
+                
+                if in_page_urls:
+                    emit(f"[*] Extracting URLs on {url}")
+                    added = compare_lists(urls_to_scan, in_page_urls)
+                
+                    emit(f"Found {len(in_page_urls)} URLs, {len(added)} new\n")
+                    emit("\n".join(in_page_urls) + "\n")
+
+                    if possible_urls:
+                        for p_url in possible_urls:
+                            emit(f"[*] Possible urls on {p_url}")
+                            emit("\n".join(possible_urls[p_url]) + "\n")
+
+                    if comments:
+                        for c_url in comments:
+                            emit(f"[*] Comments on {c_url}")
+                            emit("\n".join(comments[c_url]) + "\n")
+
+                    found_urls = merge_lists(found_urls, in_page_urls)
+
+
+        if not args.interactive or ask_yn("\nDirectory bruteforcing"):
+
+            wordlist = prompt_or_default("Wordlist", "wordlists/web_best.txt", args.interactive)
+            filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
+            
+            for url in parent_dirs:
+                emit(f"[*] Directory fuzzing on {url}")
+
+                cmd = ["ffuf", "-u", f"{url}FUZZ", "-w", wordlist, *shlex.split(filters), "-ac"]
+                if args.output:
+                    cmd.extend(["-of", "md", "-o", f"ffuf_directory_{args.output}"])
+
+                emit(shlex.join(cmd) + "\n")
+                run_tool(cmd, emit, ignore_stderr=True)
+                emit()
+
+
+        urls_scanned = merge_lists(urls_scanned, urls_to_scan)
+
         if found_urls:
-            added = compare_lists(urls, found_urls)
-        
-            emit(f"\n[*] {url}")
-            emit(f"Found {len(found_urls)} URLs, {len(added)} new")
-            emit("\n".join(found_urls))
-            emit()
 
-            if possible_urls:
-                for p_url in possible_urls:
-                    emit(f"\n[*] {p_url}")
-                    emit("\n".join(possible_urls[p_url]))
-            
-            if comments:
-                emit(f"\n{comments}")
+            urls_to_scan = []
+            found_urls = sorted([url for url in found_urls if url not in urls_scanned])
+            emit(f"Found {len(found_urls)} URLs, select any URL you want to scan")
+            ADD_CUSTOM_LABEL = "[+] Add custom URLs"
 
+            terminal_menu = TerminalMenu(found_urls + [ADD_CUSTOM_LABEL],
+                multi_select=True,
+                show_multi_select_hint=True,
+            )
+            custom_idx = len(found_urls)
+            menu_entry_indices = terminal_menu.show()
 
-            if args.add:
-                urls = merge_lists(urls, found_urls)
-                root_urls = get_root_urls(urls)
-                allowed_hosts = extract_hosts(urls)
+            if menu_entry_indices:
+                urls_to_scan = list(terminal_menu.chosen_menu_entries)
 
+                if custom_idx in menu_entry_indices:
+                    
+                    input_urls = []
+                    while True:
+                        url = input("Type url (empty to end): ")
+                        if url:
+                            input_urls.append(url)
+                        else:
+                            break
 
-if not args.interactive or ask_yn("\nRun whatweb on root URLs"):
-    
-    for url in root_urls:
-        found_headers = get_recon_headers(url)
+                    if input_urls:
+                        input_urls = fix_urls(input_urls)
 
-        if found_headers:
-            emit(f"[*] {url}")
-            emit("\n".join(found_headers))
-            emit()
+                        urls_to_scan = [e for e in chosen if e != ADD_CUSTOM_LABEL]
+                        urls_to_scan = merge_lists(urls_to_scan, input_urls)
 
-        cmd = ["whatweb", url]
-        emit(shlex.join(cmd))
-        run_tool(cmd, output_file=out_file)
-
-
-
-if not args.interactive or ask_yn("\nTest HTTP methods"):
-
-    for url in urls:
-        result = probe_http_methods(url)
-
-        if result:
-            emit(f"\n[*] Target: {url}\n")
-            emit("\n".join(result))
+            if not urls_to_scan:
+                emit("All done.")
+                break
 
 
-if not args.interactive or ask_yn("\nTest parameters"):
-    
-    wordlist = prompt_or_default("Wordlist", "burp-parameter-names.txt", args.interactive)
-    filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
-
-    for url in urls:
-        cmd = [
-            "ffuf",
-            "-u", f"{url}?&FUZZ={param_value}",
-            "-d", f"FUZZ={param_value}",
-            "-w", wordlist,
-            *shlex.split(filters),
-            "-ac",
-        ]
-        if args.output:
-            cmd.extend(["-of", "md", "-o", get_ffuf_output("params")])
-
-        emit(shlex.join(cmd))
-        run_tool(cmd, output_file=out_file, ignore_stderr=True)
-
-
-if not args.interactive or ask_yn("\nDirectory bruteforcing"):
-
-    wordlist = prompt_or_default("Wordlist", "web_best.txt", args.interactive)
-    filters = prompt_or_default("ffuf filters", default_ffuf_opts, args.interactive)
-    
-    for url in parent_dirs:
-        cmd = f"ffuf -u {url}FUZZ -w {wordlist} {filters} -ac {get_ffuf_output("dir")} 2>/dev/null"
-
-        emit(shlex.join(cmd))
-        run_tool(cmd, output_file=out_file, ignore_stderr=True)
-
-emit()
-emit("All done.")
-
-
-# test method one by one
+if __name__ == "__main__":
+    main()
