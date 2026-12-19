@@ -45,8 +45,13 @@ URL_ATTRS: dict[str, tuple[str, ...]] = {
     "base": ("href",),
 }
 
+#JS_URL_REGEX = re.compile(
+#    r"""(?:"|'|`)((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))(?:"|'|`)"""
+#)
+
+
 JS_URL_REGEX = re.compile(
-    r"""(?:"|'|`)((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))(?:"|'|`)"""
+    r"""["'`]((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))["'`]"""
 )
 
 s = requests.Session()
@@ -125,7 +130,7 @@ def is_script_or_text_response(url: str, res) -> bool:
     )
 
 
-def discover_urls_and_dirs(url, allowed_domains, js_hints):
+def discover_urls_and_dirs(url, allowed_hosts, js_hints):
     queue: list[str] = [url]
     queued_or_visited: set[str] = {url}
     visited: set[str] = set()
@@ -148,8 +153,8 @@ def discover_urls_and_dirs(url, allowed_domains, js_hints):
         if is_ignored_file(current_url):
             continue
 
-        res = http_request("GET", current_url)
-        if res is None or not res.text:
+        err, res = http_request("GET", current_url)
+        if err or not res.text:
             continue
 
         if is_script_or_text_response(current_url, res):
@@ -159,7 +164,7 @@ def discover_urls_and_dirs(url, allowed_domains, js_hints):
                 for candidate in res_obj.get("urls_and_paths", [])
             ]
             filtered_js_urls = [
-                u for u in resolved_js_urls if is_url_from_same_domain(u, allowed_domains)
+                u for u in resolved_js_urls if is_url_from_same_domain(u, allowed_hosts)
             ]
 
             discovered_urls.update(filtered_js_urls)
@@ -173,7 +178,7 @@ def discover_urls_and_dirs(url, allowed_domains, js_hints):
         extracted_urls = [
             item["url"]
             for item in raw_extracted
-            if item["raw"] != "/" and is_url_from_same_domain(item["url"], allowed_domains)
+            if item["raw"] != "/" and is_url_from_same_domain(item["url"], allowed_hosts)
         ]
 
         extracted_comments = extract_html_comments(res.text)
@@ -294,7 +299,7 @@ def get_parent_dirs(urls):
 
 
 def get_recon_headers(url):
-    res = http_request("GET", url)
+    err, res = http_request("GET", url)
     if not res:
         return []
 
@@ -313,9 +318,10 @@ def http_request(method, url, **kwargs):
     try:
         res = s.request(method, url, timeout=2, allow_redirects=False, verify=False, **kwargs)
         time.sleep(delay)
-        return res
+        return None, res
     except requests.RequestException as err:
-        return None
+        print(f"Error on {method} {url} : {err}")
+        return err, None
 
 
 def diff_strings(ref: str, cur: str) -> str:
@@ -399,13 +405,16 @@ def compare_responses(reference_res, res):
 def probe_http_methods(url):
 
     results = []        
-    reference_res = http_request("GET", url)
+    err, reference_res = http_request("GET", url)
 
     if not reference_res:
         return None
 
-    for method in ["HEAD", "POST", "TRACE", "OPTIONS", "PUT", "PATCH", "DELETE", "AAAA"]:
-        res = http_request(method, url)
+    basic_methods = ["HEAD", "POST", "TRACE", "OPTIONS"]
+    more_methods = ["PUT", "PATCH", "DELETE", "AAAA"]
+
+    for method in basic_methods:
+        err, res = http_request(method, url)
         if res:
             result = compare_responses(reference_res, res)
             if result:
@@ -417,6 +426,11 @@ def probe_http_methods(url):
 
     return results
 
+
+def extract_urls_from_sitemap(txt):
+    LOC_RE = re.compile(r"<loc\b[^>]*>(.*?)</loc>", re.IGNORECASE | re.DOTALL)
+    urls = [m.strip() for m in LOC_RE.findall(txt) if m.strip()]
+    return urls
 
 def extract_urls_from_robots(robots_text: str, base_url: str) -> tuple[list[str], list[str]]:
     urls: list[str] = []
@@ -462,7 +476,7 @@ def compare_lists(list_a, list_b):
     #deleted = set_a - set_b
     #duplicate = set_a & set_b
 
-    return added
+    return list(added)
 
 
 def merge_lists(list_a, list_b):
@@ -509,7 +523,7 @@ def item_in_array(needles, haystack):
     return False
 
 
-def run_tool(cmd: list[str], emit: Emitter, *, output_file=None, ignore_stderr: bool = False) -> None:
+def run_tool(cmd: list[str], emit: Emitter, *, ignore_stderr: bool = False) -> None:
     try:
         proc = subprocess.run(
             cmd,
@@ -522,31 +536,34 @@ def run_tool(cmd: list[str], emit: Emitter, *, output_file=None, ignore_stderr: 
 
     if proc.stdout:
         emit(proc.stdout.rstrip())
-        if output_file is not None:
-            output_file.write(proc.stdout)
-            output_file.flush()
 
     if proc.stderr and not ignore_stderr:
         emit(f"[!] stderr: {proc.stderr.strip()}")
 
 
 def remove_items(items, array):
-    for i in items:
-        if i in array:
-            array.remove(i)
-    return array
+    excluded = set(items)
+    return [item for item in array if item not in excluded]
 
 
 def main():
 
+    VALID_MODES = {"all", "headers", "params", "robots", "scan_url"}
+
     parser = argparse.ArgumentParser()
     parser.add_argument("url", nargs="?", help="Target URL or file of URLs")
     parser.add_argument("-u", "--urls", help="Target URL or file of URLs")
-    parser.add_argument("-d", "--delay", type=int, default=100, help="Delay in ms between two requests")
+    parser.add_argument("-d", "--delay", type=float, default=100, help="Delay in ms between two requests")
     parser.add_argument("-o", "--output", help="Save output to a text file")
-    parser.add_argument("-m", "--mode", default="all", help="Available modes: all,headers,params,robots,scan_url")
+    parser.add_argument("-m", "--mode", default="all", help=f"Available modes: {','.join(VALID_MODES)}")
     parser.add_argument("-i", "--interactive", action="store_true", help="Ask for confirmation before each scan")
     args = parser.parse_args()
+
+    enabled_modes = args.mode.split(',')
+    for mode in enabled_modes:
+        if mode not in VALID_MODES:
+            print(f"[-] Invalid mode: {mode}")
+            exit()
 
     out_file = open(args.output, "w", encoding="utf-8") if args.output else None
     emit = Emitter(out_file)
@@ -564,7 +581,7 @@ def main():
     delay = args.delay / 1000
     default_ffuf_opts = f"-t 10 -p {delay} -H 'User-Agent: Mozilla/5.0'"
 
-    mode = args.mode.split(',')
+
 
     urls_scanned = []
 
@@ -579,7 +596,7 @@ def main():
 
         emit(f"Loaded {len(urls_to_scan)} URLs\n")
 
-        if (not args.mode or item_in_array(mode, ["all", "headers"])) and \
+        if item_in_array(["all", "headers"], enabled_modes) and \
             (not args.interactive or ask_yn("\nProbe HTTP headers")):
 
             for url in urls_to_scan:
@@ -589,7 +606,8 @@ def main():
                     emit(f"[*] HTTP headers on {url}")
                     emit("\n".join(found_headers) + "\n")
 
-        if (not args.mode or item_in_array(mode, ["all", "headers"])) and \
+
+        if item_in_array(["all", "headers"], enabled_modes) and \
             (not args.interactive or ask_yn("\nRun whatweb")):
 
             for url in parent_dirs:
@@ -600,7 +618,7 @@ def main():
                 emit()
 
 
-        if (not args.mode or item_in_array(mode, ["all", "headers"])) and \
+        if item_in_array(["all", "headers"], enabled_modes) and \
             (not args.interactive or ask_yn("\nTest HTTP methods")):
 
             for url in urls_to_scan:
@@ -611,7 +629,7 @@ def main():
                     emit("\n".join(result) + "\n")
 
 
-        if (not args.mode or item_in_array(mode, ["all", "params"])) and \
+        if item_in_array(["all", "params"], enabled_modes) and \
             (not args.interactive or ask_yn("\nTest parameters")):
             
             wordlist = prompt_or_default("Wordlist", "wordlists/arjun_params.txt", args.interactive)
@@ -630,29 +648,34 @@ def main():
                 emit()
 
 
-        if (not args.mode or item_in_array(mode, ["all", "robots"])) and \
-            (not args.interactive or ask_yn("\nAnalyze robots.txt")):
+        if item_in_array(["all", "robots"], enabled_modes) and \
+            (not args.interactive or ask_yn("Analyze robots.txt")):
 
             nb_found = 0
 
             for url in root_urls_to_scan:
-                emit(f"[*] Looking for robots.txt on {url}")
+                #emit(f"[*] Looking for robots.txt on {url}")
 
-                res = http_request("GET", urljoin(url, "robots.txt"))
+                full_url = urljoin(url, "robots.txt")
+                err, res = http_request("GET", full_url)
 
                 if res and res.text:
                     nb_found += 1
 
                     robots_urls, comments = extract_urls_from_robots(res.text, base_url=url)
                     added = compare_lists(urls_to_scan, robots_urls)
+                    added_checked = [tmp_url for tmp_url in added if is_url_from_same_domain(tmp_url, allowed_hosts)]
 
-                    if added:
-                        found_urls = merge_lists(found_urls, added)
+                    if added_checked:
+                        found_urls = merge_lists(found_urls, added_checked)
 
-                    emit(f"\n[*] {url}")
-                    emit(f"Found {len(robots_urls)} URLs, {len(added)} new\n")
+                        if len(added_checked) < len(added):
+                            emit("Some urls are not on the same host/domain")
+
+                    emit(f"\n[*] {full_url}")
+                    emit(f"Found {len(robots_urls)} URLs, {len(added_checked)} new\n")
                     emit("\n".join(robots_urls) + "\n")
-                    
+
                     if comments:
                         emit(f"Comments: \n{'\n'.join(comments)}\n")
 
@@ -660,26 +683,38 @@ def main():
                 emit("[-] No robots.txt file found")
 
 
-        if (not args.mode or item_in_array(mode, ["all", "robots"])) and \
+        if item_in_array(["all", "robots"], enabled_modes) and \
             (not args.interactive or ask_yn("\nAnalyze sitemap.xml")):
 
             nb_found = 0
 
             for url in root_urls_to_scan:
-                emit(f"[*] Looking for sitemap.xml on {url}")
+                #emit(f"[*] Looking for sitemap.xml on {url}")
 
                 full_url = urljoin(url, "sitemap.xml")
-                res = http_request("GET", full_url)
+                err, res = http_request("GET", full_url)
 
                 if res and res.text:
                     nb_found += 1
-                    emit(res.text)
+                    sitemap_urls = extract_urls_from_sitemap(res.text)
+                    added = compare_lists(urls_to_scan, sitemap_urls)
+                    added_checked = [tmp_url for tmp_url in added if is_url_from_same_domain(tmp_url, allowed_hosts)]
+
+                    if added:
+                        emit(f"\n[*] {full_url}")
+                        emit(f"Found {len(sitemap_urls)} URLs, {len(added)} total new, {len(added_checked)} in allowed host/domain\n")
+                        if added_checked:
+                            emit("\n".join(added_checked) + "\n")
+                            found_urls = merge_lists(found_urls, added_checked)
+
+                    else:
+                        emit("[-] Got sitemap.xml but found no URL in it")
 
             if nb_found == 0:
                 emit("[-] No sitemap.xml file found")
 
 
-        if (not args.mode or item_in_array(mode, ["all", "robots"])) and \
+        if item_in_array(["all", "scan_url"], enabled_modes) and \
             (not args.interactive or ask_yn("\nSearch URLs recursively")):
             
             for url in urls_to_scan:
@@ -706,7 +741,7 @@ def main():
                     found_urls = merge_lists(found_urls, in_page_urls)
 
 
-        if (not args.mode or item_in_array(mode, ["all", "scan_url"])) and \
+        if item_in_array(["all", "scan_url"], enabled_modes) and \
             (not args.interactive or ask_yn("\nDirectory bruteforcing")):
 
             wordlist = prompt_or_default("Wordlist", "wordlists/web_best.txt", args.interactive)
@@ -726,19 +761,22 @@ def main():
 
         urls_scanned = merge_lists(urls_scanned, urls_to_scan)
 
+        found_urls.sort()
 
-        print(f"Done scanning {len(urls_to_scan)} URLs")
-        print(f"Found {len(found_urls)} new URLs")
-        print(f"URLs scanned so far {'\n'.join(urls_scanned)}")
-        print()
+        emit(f"Done scanning {len(urls_to_scan)} URLs, found {len(found_urls)} new URLs")
+        emit(f"URLs scanned so far:")
+        emit('\n'.join(urls_scanned))
+        emit()
 
-        urls_to_scan = found_urls
+        emit(f"URLs found:")
+        emit('\n'.join(found_urls))
+        emit()
 
         if args.interactive and ask_yn("Keep scanning ?"):
 
-            found_urls = sorted([url for url in found_urls if url not in urls_scanned])
-            emit(f"Found {len(found_urls)} URLs, select any URL you want to scan")
             ADD_CUSTOM_LABEL = "[+] Add custom URLs"
+            found_urls = sorted([url for url in found_urls if url not in urls_scanned])
+            emit(f"\nFound {len(found_urls)} URLs, select any URL you want to scan")
 
             terminal_menu = TerminalMenu(found_urls + [ADD_CUSTOM_LABEL],
                 multi_select=True,
@@ -751,20 +789,18 @@ def main():
                 urls_to_scan = list(terminal_menu.chosen_menu_entries)
 
                 if custom_idx in menu_entry_indices:
-                    
                     input_urls = []
+
                     while True:
                         url = input("Type url (empty to end): ")
-                        if url:
-                            input_urls.append(url)
-                        else:
+                        if not url:
                             break
+                        input_urls.append(url)
 
-                    if input_urls:
-                        input_urls = fix_urls(input_urls)
+                    urls_to_scan = merge_lists(urls_to_scan, fix_urls(input_urls))
 
-                        urls_to_scan = [e for e in chosen if e != ADD_CUSTOM_LABEL]
-                        urls_to_scan = merge_lists(urls_to_scan, input_urls)
+        elif not args.interactive:
+            break
 
         if not urls_to_scan:
             emit("All done.")
