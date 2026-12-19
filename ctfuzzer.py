@@ -26,8 +26,18 @@ class Emitter:
             self.out_file.flush()
 
 _CLEAN_TARGET_RE = re.compile(r"^[A-Za-z0-9._~:/@-]+$")
+LOC_RE = re.compile(r"<loc\b[^>]*>(.*?)</loc>", re.IGNORECASE | re.DOTALL)
+
+#JS_URL_REGEX = re.compile(r"""(?:"|'|`)((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))(?:"|'|`)""")
+
+JS_URL_REGEX = re.compile(r"""["'`]((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))["'`]""")
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+IGNORE_EXT = {"css","jpg","jpeg","png","gif","webp","svg","ico","woff","woff2","ttf","eot","mp4","webm","mp3","wav","pdf","zip","tar","gz"}
+SCRIPT_EXT = {"js", "mjs", "cjs"}
+TEXT_EXT = {"txt", "json", "xml", "map", "csv"}
+
 IGNORE_HEADERS = {"date", "etag", "connection", "content-length", "content-type", "keep-alive"}
 URL_ATTRS: dict[str, tuple[str, ...]] = {
     "a": ("href",),
@@ -45,14 +55,6 @@ URL_ATTRS: dict[str, tuple[str, ...]] = {
     "base": ("href",),
 }
 
-#JS_URL_REGEX = re.compile(
-#    r"""(?:"|'|`)((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))(?:"|'|`)"""
-#)
-
-
-JS_URL_REGEX = re.compile(
-    r"""["'`]((?:https?://[^\s"'`<>]+|\.{0,2}/[A-Za-z0-9_./?=&%-]+))["'`]"""
-)
 
 s = requests.Session()
 delay = 0.1
@@ -99,10 +101,6 @@ def extract_urls_from_script(txt, js_hints):
         "urls_and_paths": quoted_matches,
         "hint_lines": hint_lines,
     }
-
-IGNORE_EXT = {"css","jpg","jpeg","png","gif","webp","svg","ico","woff","woff2","ttf","eot","mp4","webm","mp3","wav","pdf","zip","tar","gz"}
-SCRIPT_EXT = {"js", "mjs", "cjs"}
-TEXT_EXT = {"txt", "json", "xml", "map", "csv"}
 
 
 def get_url_ext(url: str) -> str:
@@ -157,36 +155,38 @@ def discover_urls_and_dirs(url, allowed_hosts, js_hints):
         if err or not res.text:
             continue
 
-        if is_script_or_text_response(current_url, res):
-            res_obj = extract_urls_from_script(res.text, js_hints)
-            resolved_js_urls = [
-                urljoin(current_url, candidate)
-                for candidate in res_obj.get("urls_and_paths", [])
-            ]
-            filtered_js_urls = [
-                u for u in resolved_js_urls if is_url_from_same_domain(u, allowed_hosts)
-            ]
 
-            discovered_urls.update(filtered_js_urls)
-            enqueue(filtered_js_urls)
-
-            if res_obj["hint_lines"]:
-                possible_urls[current_url] = res_obj["hint_lines"]
-            continue
-
-        raw_extracted = extract_urls_from_page(res.text, base_url=current_url)
-        extracted_urls = [
-            item["url"]
-            for item in raw_extracted
-            if item["raw"] != "/" and is_url_from_same_domain(item["url"], allowed_hosts)
+        # Always scan response text for embedded URLs/paths (catches fetch("/interesting/url")
+        # in inline <script> tags as well as standalone .js / JSON / text responses).
+        res_obj = extract_urls_from_script(res.text, js_hints)
+        resolved_js_urls = [
+            urljoin(current_url, candidate)
+            for candidate in res_obj.get("urls_and_paths", [])
         ]
+        filtered_js_urls = [
+            u for u in resolved_js_urls if is_url_from_same_domain(u, allowed_hosts)
+        ]
+        discovered_urls.update(filtered_js_urls)
+        enqueue(filtered_js_urls)
 
-        extracted_comments = extract_html_comments(res.text)
-        if extracted_comments:
-            comments[current_url] = extracted_comments
+        if res_obj["hint_lines"]:
+            possible_urls[current_url] = res_obj["hint_lines"]
 
-        discovered_urls.update(extracted_urls)
-        enqueue(extracted_urls)
+        # Only run HTML tag/comment extraction when it's not clearly a script/data file.
+        if not is_script_or_text_response(current_url, res):
+            raw_extracted = extract_urls_from_page(res.text, base_url=current_url)
+            extracted_urls = [
+                item["url"]
+                for item in raw_extracted
+                if item["raw"] != "/" and is_url_from_same_domain(item["url"], allowed_hosts)
+            ]
+            discovered_urls.update(extracted_urls)
+            enqueue(extracted_urls)
+
+            extracted_comments = extract_html_comments(res.text)
+            if extracted_comments:
+                comments[current_url] = extracted_comments
+
 
     return sorted(discovered_urls), possible_urls, comments
 
@@ -320,7 +320,6 @@ def http_request(method, url, **kwargs):
         time.sleep(delay)
         return None, res
     except requests.RequestException as err:
-        print(f"Error on {method} {url} : {err}")
         return err, None
 
 
@@ -413,7 +412,7 @@ def probe_http_methods(url):
     basic_methods = ["HEAD", "POST", "TRACE", "OPTIONS"]
     more_methods = ["PUT", "PATCH", "DELETE", "AAAA"]
 
-    for method in basic_methods:
+    for method in basic_methods + more_methods:
         err, res = http_request(method, url)
         if res:
             result = compare_responses(reference_res, res)
@@ -428,9 +427,9 @@ def probe_http_methods(url):
 
 
 def extract_urls_from_sitemap(txt):
-    LOC_RE = re.compile(r"<loc\b[^>]*>(.*?)</loc>", re.IGNORECASE | re.DOTALL)
     urls = [m.strip() for m in LOC_RE.findall(txt) if m.strip()]
     return urls
+
 
 def extract_urls_from_robots(robots_text: str, base_url: str) -> tuple[list[str], list[str]]:
     urls: list[str] = []
@@ -594,7 +593,7 @@ def main():
         parent_dirs = get_parent_dirs(urls_to_scan)
         parent_dirs = remove_items(urls_scanned, parent_dirs)
 
-        emit(f"Loaded {len(urls_to_scan)} URLs\n")
+        emit(f"Loaded {len(urls_to_scan)} URLs")
 
         if item_in_array(["all", "headers"], enabled_modes) and \
             (not args.interactive or ask_yn("\nProbe HTTP headers")):
@@ -604,18 +603,17 @@ def main():
 
                 if found_headers:
                     emit(f"[*] HTTP headers on {url}")
-                    emit("\n".join(found_headers) + "\n")
+                    emit("\n".join(found_headers))
 
 
         if item_in_array(["all", "headers"], enabled_modes) and \
             (not args.interactive or ask_yn("\nRun whatweb")):
 
             for url in parent_dirs:
-                emit(f"[*] Running whatweb on {url}")
+                #emit(f"[*] Running whatweb on {url}")
                 cmd = ["whatweb", url]
                 emit(shlex.join(cmd))
                 run_tool(cmd, emit)
-                emit()
 
 
         if item_in_array(["all", "headers"], enabled_modes) and \
@@ -626,7 +624,7 @@ def main():
 
                 if result:
                     emit(f"\n[*] Probing HTTP methods on {url}\n")
-                    emit("\n".join(result) + "\n")
+                    emit("\n".join(result))
 
 
         if item_in_array(["all", "params"], enabled_modes) and \
@@ -649,12 +647,11 @@ def main():
 
 
         if item_in_array(["all", "robots"], enabled_modes) and \
-            (not args.interactive or ask_yn("Analyze robots.txt")):
+            (not args.interactive or ask_yn("\nAnalyze robots.txt")):
 
             nb_found = 0
 
             for url in root_urls_to_scan:
-                #emit(f"[*] Looking for robots.txt on {url}")
 
                 full_url = urljoin(url, "robots.txt")
                 err, res = http_request("GET", full_url)
@@ -689,7 +686,6 @@ def main():
             nb_found = 0
 
             for url in root_urls_to_scan:
-                #emit(f"[*] Looking for sitemap.xml on {url}")
 
                 full_url = urljoin(url, "sitemap.xml")
                 err, res = http_request("GET", full_url)
@@ -728,17 +724,17 @@ def main():
                     emit(f"Found {len(in_page_urls)} URLs, {len(added)} new\n")
                     emit("\n".join(in_page_urls) + "\n")
 
-                    if possible_urls:
-                        for p_url in possible_urls:
-                            emit(f"[*] Possible urls on {p_url}")
-                            emit("\n".join(possible_urls[p_url]) + "\n")
-
-                    if comments:
-                        for c_url in comments:
-                            emit(f"[*] Comments on {c_url}")
-                            emit("\n".join(comments[c_url]) + "\n")
-
                     found_urls = merge_lists(found_urls, in_page_urls)
+
+                if possible_urls:
+                    for p_url in possible_urls:
+                        emit(f"[*] Possible urls on {p_url}")
+                        emit("\n".join(possible_urls[p_url]) + "\n")
+
+                if comments:
+                    for c_url in comments:
+                        emit(f"[*] Comments on {c_url}")
+                        emit("\n".join(comments[c_url]) + "\n")
 
 
         if item_in_array(["all", "scan_url"], enabled_modes) and \
@@ -771,6 +767,7 @@ def main():
         emit(f"URLs found:")
         emit('\n'.join(found_urls))
         emit()
+        urls_to_scan = []
 
         if args.interactive and ask_yn("Keep scanning ?"):
 
@@ -785,19 +782,24 @@ def main():
             custom_idx = len(found_urls)
             menu_entry_indices = terminal_menu.show()
 
+
             if menu_entry_indices:
-                urls_to_scan = list(terminal_menu.chosen_menu_entries)
+                urls_to_scan = [
+                    found_urls[idx]
+                    for idx in menu_entry_indices
+                    if idx != custom_idx and 0 <= idx < len(found_urls)
+                ]
 
                 if custom_idx in menu_entry_indices:
                     input_urls = []
-
                     while True:
-                        url = input("Type url (empty to end): ")
+                        url = input("Type url (empty to end): ").strip()
                         if not url:
                             break
                         input_urls.append(url)
 
-                    urls_to_scan = merge_lists(urls_to_scan, fix_urls(input_urls))
+                    if input_urls:
+                        urls_to_scan = merge_lists(urls_to_scan, fix_urls(input_urls))
 
         elif not args.interactive:
             break
