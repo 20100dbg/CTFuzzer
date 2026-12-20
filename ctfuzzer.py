@@ -2,16 +2,15 @@
 import argparse
 import os
 import re
-import time
-from urllib.parse import urljoin, urlsplit, urlunsplit
-
-from simple_term_menu import TerminalMenu
-from bs4 import BeautifulSoup, Comment
-from Levenshtein import ratio
 import requests
-import urllib3
 import shlex
 import subprocess
+import time
+import urllib3
+from bs4 import BeautifulSoup, Comment
+from Levenshtein import ratio
+from simple_term_menu import TerminalMenu
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 
 class Emitter:
@@ -59,14 +58,12 @@ URL_ATTRS: dict[str, tuple[str, ...]] = {
 s = requests.Session()
 delay = 0.1
 
-def load(filename):
-    if not filename:
-        return []
-
+def load_file(filename):
     if os.path.exists(filename):
         with open(filename) as f:
             return [x.strip() for x in f if x.strip()]
-    return filename.split(",")
+    else:
+        raise FileNotFoundError(f"{filename} was not found")
 
 
 def is_url_from_same_domain(url, allowed):
@@ -109,9 +106,6 @@ def get_url_ext(url: str) -> str:
     return ext.lstrip(".").lower()
 
 
-def is_ignored_file(url: str) -> bool:
-    return get_url_ext(url) in IGNORE_EXT
-
 
 def is_script_or_text_response(url: str, res) -> bool:
     ext = get_url_ext(url)
@@ -135,6 +129,9 @@ def discover_urls_and_dirs(url, allowed_hosts, js_hints):
     discovered_urls: set[str] = set()
     possible_urls = {}
     comments = {}
+
+    def is_ignored_file(url: str) -> bool:
+        return get_url_ext(url) in IGNORE_EXT
 
     def enqueue(candidates) -> None:
         for candidate in candidates:
@@ -562,7 +559,7 @@ def main():
     for mode in enabled_modes:
         if mode not in VALID_MODES:
             print(f"[-] Invalid mode: {mode}")
-            exit()
+            return
 
     out_file = open(args.output, "w", encoding="utf-8") if args.output else None
     emit = Emitter(out_file)
@@ -724,7 +721,7 @@ def main():
                     emit(f"Found {len(in_page_urls)} URLs, {len(added)} new\n")
                     emit("\n".join(in_page_urls) + "\n")
 
-                    found_urls = merge_lists(found_urls, in_page_urls)
+                    found_urls = merge_lists(found_urls, added)
 
                 if possible_urls:
                     for p_url in possible_urls:
