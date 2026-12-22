@@ -564,14 +564,18 @@ def main():
     out_file = open(args.output, "w", encoding="utf-8") if args.output else None
     emit = Emitter(out_file)
 
-    urls_to_scan = args.urls or args.url
-    if not urls_to_scan:
+    if args.url:
+        urls_to_scan = [args.url]
+    
+    elif args.urls:
+        urls_to_scan = load_file(args.urls)
+
+    else:
         parser.error("Provide a target URL/file positionally or via -u/--urls.")
 
-    urls_to_scan = load(urls_to_scan)
     urls_to_scan = fix_urls(urls_to_scan)
 
-    js_hints = load("wordlists/js_hints.txt")
+    js_hints = load_file("wordlists/js_hints.txt")
 
     global delay
     delay = args.delay / 1000
