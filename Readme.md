@@ -62,3 +62,9 @@ python3 main.py http://example.com -a
 # Output to file
 python3 main.py http://example.com -o results.txt
 ```
+
+#### Todo
+- Add verbose options: 0 = normal, 1 = add non-interesting things, stats, 2 = debug
+- add proxy options
+- build tests
+- rename ffuf output filename, include url-encoded path
